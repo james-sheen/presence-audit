@@ -18,6 +18,39 @@ The protocol in `protocols.py` is the whole contract a vertical is written
 against. If something here needs a member the protocol does not declare, the
 protocol is wrong — not your vertical.
 
+## How a declared point is paired with a live one
+
+By name, then by normalised name, then by the vertical's template pattern. Each
+live point pairs with at most one declaration, and a point is claimed by itself,
+not by its address: two points at one address are two points. A declaration
+takes the first point under its name that no other declaration has taken, in
+capture order, so two declarations that expect a reading pair with two live
+points when the capture has two. Within each of the three passes, declarations
+that expect a reading are paired first, enabled before disabled, so an entry that
+reads nothing (a control entry naming the point it takes as input, say) or one
+the configuration switched off cannot take the live point from the declaration
+that should have it. An entry that expects no reading takes no point at all from
+under a name a reading declaration took a point from -- its exact name in the
+exact pass, its normalised name in the normalised pass: a second point there stays
+`undeclared_present`. The report still lists matches and absences in declaration
+order, and `duplicate_address` is reported for a name holding more points than
+the declarations claimed.
+
+A declaration carries no address. So where more than one declaration of a name
+took a point and the name has more than one point, which declaration took which
+is capture order, and the report says so: each such match has `how == "order"`,
+and an enabled one has a `matched_inexactly` finding beside it. What the pairing
+then finds, a drifted threshold say, is still reported.
+
+**Open.** On a complete capture, when a name has fewer live points than enabled
+reading declarations, the rest are reported `declared_absent`. Two parts declared
+under one name with one of them fitted and served reads that way too, and
+whether such a point is a part not fitted or a part that failed is a fact about
+the machine, not something a name can settle. What would settle it is a capture
+from a real machine whose declaration lists two parts under one name: if it
+serves one point, a declaration needs a way to say *one of these*, and that is
+the vertical's to declare, not the core's to guess.
+
 ## Registering a vertical
 
 Three ways in, resolved before anything is read:
@@ -98,8 +131,11 @@ captures holding no point marks its report `compared_nothing`, which the JSON
 carries and the text says in place of *no changes*; `compare` withholds absence
 from an incomplete capture that records no error, rather than raising on the error
 it does not have; and `validate_attestation` refuses an artifact whose run put no
-entity in front of the engine. None of them is scored here -- the exit code stays
-the caller's, and by the rule above a caller reads each as `2`.
+entity in front of the engine. Of those four, the incomplete capture is the one a
+report can see for itself: `DiffReport.exit_code` is `2` for a capture that did not complete,
+whatever else the comparison found, and the JSON report carries that `2`. The
+other three are not scored here -- the exit code stays the caller's, and by the
+rule above a caller reads each as `2`.
 
 **The floors are not here and will not be.** Which finding class or decline
 reason floors at which code depends on what the axiom means where you are and
@@ -107,6 +143,67 @@ how often it fires on a healthy population. A package that cannot see a domain
 cannot make that call, and a shared default would be decided once by whoever
 wrote the first vertical and inherited by everyone after. Verticals keep their
 own floor tables and share this.
+
+## Comparing two captures
+
+`compare_walks(before, after)` answers a different question from `compare`: what
+changed between two captures of one system, with no declaration in it. A point is
+paired with its counterpart by name; then through a prefix map the caller
+declared; then by address, where the vocabulary's `same_point` agrees. What is
+left is `point_removed` or `point_added`, both withheld when either capture did
+not complete.
+
+Within one name, points keep their partners at the same address when every
+address on one side is also on the other: a reorder, a removal or an addition
+reads as exactly that. Where no address settles which point is which, the answer
+is the one it always was: the name's first point pairs with its first, and every
+other point of the name goes to the address pass. Two points of one name at one
+address on both sides pair in capture order. Open: a source that numbers its
+addresses by position reads, after an insertion, as a removal and an addition,
+and a pair made by position is said by no change of its own yet.
+
+It lives in `presence_audit.regression`. Each change has a `kind`, the point it
+is about and a sentence of detail, and `RegressionReport.regressions` is the
+changes marked worse below, together with any kind the vertical itself names as
+worse. Six of the kinds come from the vertical, which alone can read what
+they compare (`point_changes`, `capture_changes`); a report spells a kind that
+names a point in the vertical's own noun.
+
+| kind | what it means | worse |
+|---|---|---|
+| `aggregation_prefix_shift` | every unpaired name of the earlier capture shares one leading string, every unpaired name of the later one shares another, and what follows matches one for one; it names the two strings and pairs nothing | no |
+| `point_removed` | a point of the earlier capture is in the later one under no name and at no address | yes |
+| `point_renamed` | the same address holds a point under another name, so anything keyed on the old name stops matching | yes |
+| `reading_lost` | a point still enabled no longer reads (from the vertical) | yes |
+| `point_disabled` | a point switched off since the earlier capture (from the vertical) | yes |
+| `threshold_removed` | a threshold the earlier capture carried is gone | yes |
+| `threshold_moved` | a threshold's value changed | yes |
+| `units_changed` | a point's reading units changed (from the vertical) | yes |
+| `tree_shape_gone` | an interface the earlier capture served is no longer served (from the vertical) | no |
+| `field_drift` | objects carry properties their published schema does not declare (from the vertical) | no |
+| `walk_incomplete` | one capture or both did not finish, so no point is reported added or removed | no |
+| `threshold_added` | a threshold appeared where the earlier capture carried none | no |
+| `point_enabled` | a point switched on since the earlier capture (from the vertical) | no |
+| `point_added` | a point is in the later capture and not in the earlier one | no |
+| `aggregation_prefix_paired` | a pair made only through the declared prefix map; everything said of that point rests on that claim | no |
+
+**The prefix map** is a list of `(old, new)` pairs handed to
+`compare_walks(..., prefix_map=...)`, and a name in the earlier capture that
+begins with `old` is read as beginning with `new`. The longest `old` is tried
+first, whatever order the pairs are given in; where one `old` is given twice,
+the first given wins and the other is never used. A command line writes
+each pair as one string and reads it with `parse_prefix_map`:
+
+- `OLD=NEW`: the prefix changed;
+- `OLD=`: the prefix was dropped;
+- `=NEW`: a prefix was added to every name;
+- `=` alone declares nothing and is refused, as is a string with no equals sign.
+
+The split is on the first equals sign, so an old prefix holding one cannot be
+written in that form; `prefix_pairs` takes the two halves as two values instead,
+with no separator to escape (`prefix_pairs([("ns=2;s=", "ns=3;s=")])`). Nothing
+is paired by a prefix nobody declared: when the shape of a moved prefix is seen
+it is said by `aggregation_prefix_shift`, and the removals stay removals.
 
 ## Two domains in one process
 
@@ -376,6 +473,38 @@ those are two different facts -- writes `gain`, `gain_basis` and the fit's sprea
 and keeps the file only if it loads back carrying them. The calling distribution
 names itself in the basis (`by=`); the command, and the history it fitted from,
 stay in the vertical.
+
+## Saying a key given and not read
+
+A loader that reads the keys it knows and passes over the rest makes a misspelt
+key silent: the file loads and the key has no effect. `presence_audit.unread` is
+where a loader says such a key, in one sentence shared by every loader that
+takes it. The loader lists what it reads once, per depth (`""` the top,
+`"items[]"` each entry of a list, `"origin"` a nested mapping, `"members.*"`
+each value of a mapping keyed by names), and after its verb's other output:
+
+```
+import sys
+
+from presence_audit.unread import unread_keys, say_unread
+
+KEYS_READ = {"": frozenset({"items"}), "items[]": frozenset({"type", "name"})}
+rows = unread_keys({"items": [{"Type": "a", "name": "x"}]}, KEYS_READ)
+say_unread(rows, "in.json", sys.stderr)
+# unread key: in.json: items[].Type is not a key this build reads, so it has no effect -- did you mean `type`? (1 of 1)
+```
+
+The hint is the engine's rule: the read key matched without case, else the
+nearest by `difflib` at 0.8, else none. Keys a format lets a producer carry are
+named in `carried`, per depth as the keys read are: carried at one depth, a key
+given at another is said like any other, and a carried depth nothing compares
+is refused at the call. A depth that holds no mapping gives no row, since the
+loader's own refusal answers that. A key that is not text (a YAML `on:` read as
+`True`, a number) is said by its printed form, with `-- it is not text`, and a
+control character in a key is printed escaped. **It changes no exit code**: the lines are
+a notice, and the verb decides what it decided before. `keys_read_in_source`
+is for the test beside each loader: it reads the loader's source and returns
+the keys each depth's variables read as literals, to hold against the list.
 
 ## Status
 

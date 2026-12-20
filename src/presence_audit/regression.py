@@ -42,6 +42,7 @@ assumed.
 
 from __future__ import annotations
 
+from collections import deque
 from dataclasses import dataclass, field
 from typing import Sequence
 
@@ -131,24 +132,66 @@ class RegressionReport:
 
 
 def _index(points: Sequence[CapturedPoint]) -> tuple[
-        dict[str, CapturedPoint], dict[str, CapturedPoint]]:
-    """By name and by URI, first occurrence winning in both.
+        dict[str, list[CapturedPoint]], dict[str, CapturedPoint]]:
+    """Every point by name, in capture order; by address, the first.
 
     Takes the POINTS, not the capture. Reading `capture.points` here as well as
     in the caller is what made every pairing depend on a capture handing back
     the same objects twice -- see `_compare_walks`.
 
-    `setdefault` rather than assignment because a machine can report the same name
-    twice -- the deprecated tree and the modern collection both carry it, and a
-    walk that read both keeps whichever survived the shape merge. Last-wins would
-    silently pair against a different object between the two walks.
+    A LIST PER NAME, because a capture can hold one name at two addresses and
+    both points survive. Keeping only the first of each name paired first with
+    first whatever their addresses, so two captures listing the same two points
+    in the other order reported one removal and one addition where nothing had
+    moved. Which point of a name pairs with which is `_pair_by_name`'s rule.
     """
-    by_name: dict[str, CapturedPoint] = {}
+    by_name: dict[str, list[CapturedPoint]] = {}
     by_path: dict[str, CapturedPoint] = {}
     for point in points:
-        by_name.setdefault(point.name, point)
+        by_name.setdefault(point.name, []).append(point)
         by_path.setdefault(point.path, point)
     return by_name, by_path
+
+
+def _pair_by_name(olds: Sequence[CapturedPoint],
+                  news: Sequence[CapturedPoint]) -> list[tuple[CapturedPoint, CapturedPoint]]:
+    """Pair the points of one name across two captures, each point at most once.
+
+    **By address where the addresses settle it:** when every address on one
+    side is also on the other -- the points were reordered, or some were
+    removed, or some were added -- a point pairs with a counterpart at the
+    same address, and what is left over is exactly what came or went. The
+    addresses are compared as SETS, so a side that holds one address twice
+    counts as holding it; its copies pair in capture order while the other
+    side has copies of that address left, and a copy with none left goes to
+    the address pass with the rest.
+
+    **Otherwise exactly as before this rule:** the name's first point with its
+    first, and every other point of the name to the address pass, where what
+    stays unpaired is a removal or an addition. Nothing in two captures says
+    which of several same-name points is which when no address settles it, so
+    this changes no answer there. Open: a source that numbers its addresses by
+    position reads, after an insertion, as a removal and an addition, as it
+    always has; and a pair made by position is said by no change of its own.
+
+    Cost: one dictionary per name, one lookup per point -- linear in the
+    points of the name.
+    """
+    if not olds or not news:
+        return []
+    old_paths = {p.path for p in olds}
+    new_paths = {p.path for p in news}
+    if not (old_paths <= new_paths or new_paths <= old_paths):
+        return [(olds[0], news[0])]
+    waiting: dict = {}
+    for new in news:
+        waiting.setdefault(new.path, deque()).append(new)
+    pairs: list[tuple[CapturedPoint, CapturedPoint]] = []
+    for old in olds:
+        left = waiting.get(old.path)
+        if left:
+            pairs.append((old, left.popleft()))
+    return pairs
 
 
 def prefix_pairs(renames: Sequence[Sequence[str]]) -> list[tuple[str, str]]:
@@ -249,9 +292,11 @@ def _pair(before_points: Sequence[CapturedPoint], after_points: Sequence[Capture
     claimed_before: set[int] = set()
     claimed_after: set[int] = set()
 
-    for name, old in before_names.items():
-        new = after_names.get(name)
-        if new is not None:
+    def unclaimed(points, claimed):
+        return [p for p in points or () if id(p) not in claimed]
+
+    for name, olds in before_names.items():
+        for old, new in _pair_by_name(olds, after_names.get(name, [])):
             pairs.append((old, new))
             claimed_before.add(id(old))
             claimed_after.add(id(new))
@@ -266,19 +311,17 @@ def _pair(before_points: Sequence[CapturedPoint], after_points: Sequence[Capture
     # names had also changed -- and a name change on top of a prefix change is
     # exactly the case the existing rule refuses to guess at.
     if prefix_map:
-        for name, old in before_names.items():
-            if id(old) in claimed_before:
-                continue
+        for name, olds in before_names.items():
             rewritten = _apply_prefix(name, prefix_map)
             if rewritten == name:
                 continue
-            new = after_names.get(rewritten)
-            if new is None or id(new) in claimed_after:
-                continue
-            pairs.append((old, new))
-            prefixed.append((old, new))
-            claimed_before.add(id(old))
-            claimed_after.add(id(new))
+            for old, new in _pair_by_name(
+                    unclaimed(olds, claimed_before),
+                    unclaimed(after_names.get(rewritten), claimed_after)):
+                pairs.append((old, new))
+                prefixed.append((old, new))
+                claimed_before.add(id(old))
+                claimed_after.add(id(new))
 
     # Third pass, over what the name passes could not place. A URI that survived
     # while its name changed is the rename case; nothing else in two walks

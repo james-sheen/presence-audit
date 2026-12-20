@@ -34,6 +34,7 @@ from dataclasses import dataclass, field
 from typing import Any, Iterable, Sequence
 
 from .protocols import DeclarationSource, DeclaredPoint
+from . import exit_contract as _exit_contract
 from . import vocabulary as _vocabulary
 from .protocols import Capture, CapturedPoint
 
@@ -102,7 +103,7 @@ class Finding:
 class Match:
     declared: DeclaredPoint
     live: CapturedPoint
-    how: str          # "exact" | "normalised" | "template"
+    how: str          # "exact" | "order" | "normalised" | "template"
 
 
 @dataclass
@@ -148,8 +149,17 @@ class DiffReport:
 
     @property
     def exit_code(self) -> int:
-        """Non-zero when something got worse, so CI can gate on it."""
-        return 1 if self.regressions else 0
+        """`0` clean, `1` something got worse, `2` the capture did not complete.
+
+        `2` whatever else was found, because `2` outranks `1` in the exit
+        contract. An incomplete capture withholds every absence finding, so a
+        report of one with nothing else wrong scored `0` -- and a gate reading
+        this passed a run in which nothing could be judged absent. The report
+        holds `walk_complete` itself, so it is the report that says so.
+        """
+        if not self.walk_complete:
+            return _exit_contract.INCOMPLETE
+        return _exit_contract.FINDINGS if self.regressions else _exit_contract.CLEAN
 
     def counts(self) -> dict[str, int]:
         with _vocabulary.using(self.vocabulary):
@@ -185,74 +195,161 @@ def normalise_name(name: str) -> str:
     return _SEPARATORS.sub("_", name.strip().lower())
 
 
-def _index_live(walk: Capture) -> tuple[dict[str, CapturedPoint],
-                                        dict[str, CapturedPoint], dict[str, int]]:
-    """By name and by normalised name, first occurrence winning -- and how many
-    points were seen at each address.
+def _index_live(points: Sequence[CapturedPoint]) -> tuple[
+        dict[str, list[CapturedPoint]], dict[str, list[CapturedPoint]]]:
+    """Every point by name and by normalised name, in capture order.
 
-    THE THIRD VALUE IS THE POINT OF IT. `setdefault` keeps the first point at an
-    address and discards every later one, so which of them a declared point is
-    judged against is the order the capture happened to list them in. Two points
-    at one address that differ in whether they read give `reading` in one order
-    and `present_not_reading`, a finding and a regression in the other -- from
-    the same two points, with nothing anywhere saying one was dropped.
+    Takes the POINTS, read once by the caller: a claim below is the point
+    itself, and a capture may build its points afresh on every read.
 
-    The rule is not changed here: a declared address still matches one point.
-    What changes is that the discard stops being silent, which is the half that
-    makes it a defect rather than a limitation. Matching the SET of points at an
-    address is a change to `Match` and a design question, not a patch.
+    A LIST PER NAME, NOT THE FIRST POINT. This used `setdefault`, keeping the
+    first point at a name and discarding the rest, and that made two false
+    reports. A declaration that names one point twice (two parts that can fill
+    one position, both declared in one record) against a capture with two
+    points under that name paired the first and reported the second
+    `declared_absent` -- while it sat in the capture, reading. And when the
+    capture had one point, the declaration listed first took it, whatever it
+    was. The pairing below takes the first point not yet claimed, so each point
+    pairs once and each declaration gets the next one under its name.
     """
-    exact: dict[str, CapturedPoint] = {}
-    normalised: dict[str, CapturedPoint] = {}
-    seen: dict[str, int] = {}
-    for point in walk.points:
-        exact.setdefault(point.name, point)
-        normalised.setdefault(normalise_name(point.name), point)
-        seen[point.name] = seen.get(point.name, 0) + 1
-    return exact, normalised, {name: n for name, n in seen.items() if n > 1}
+    exact: dict[str, list[CapturedPoint]] = {}
+    normalised: dict[str, list[CapturedPoint]] = {}
+    for point in points:
+        exact.setdefault(point.name, []).append(point)
+        normalised.setdefault(normalise_name(point.name), []).append(point)
+    return exact, normalised
 
 
-def _pair(declaration: Iterable[DeclaredPoint], walk: Capture) -> tuple[
+def _first_unclaimed(points: list | None, claimed: set) -> CapturedPoint | None:
+    """The first of these points not yet claimed.
+
+    CLAIMED BY ITSELF, NEVER BY ITS ADDRESS. Keyed by address, a second point
+    at an address already taken counted as taken though nobody took it, so it
+    was in no list and no finding; and every point with no address shared one
+    key, so the first one paired blocked every other, across names.
+
+    Cost: a name's list is scanned once per declaration of that name, so
+    pairing is quadratic in one name's declarations and linear in names.
+    """
+    for point in points or ():
+        if id(point) not in claimed:
+            return point
+    return None
+
+
+def _claim_order(declared: DeclaredPoint) -> int:
+    """Which declarations claim a point first: enabled ones that expect a
+    reading, then disabled ones that do, then those that expect none.
+
+    A format can declare a thing that reads nothing under the name of a point
+    it refers to -- a control entry naming the point it takes as input -- and
+    in declaration order that entry came first and took the one live point,
+    leaving the point itself reported `declared_absent` while present and
+    reading. A declaration the configuration marks disabled still expects a
+    reading by its type, and listed first it did the same to the enabled one.
+    Both are the declaration's own word, read here, not a guess about the
+    machine.
+    """
+    if not expects_reading(declared):
+        return 2
+    return 1 if declared.disabled else 0
+
+
+def _pair(declaration: Iterable[DeclaredPoint], points: Sequence[CapturedPoint]) -> tuple[
         list[Match], list[DeclaredPoint], dict[str, int]]:
-    exact, normalised, duplicated = _index_live(walk)
-    claimed: set[str] = set()
+    exact, normalised = _index_live(points)
+    claimed: set[int] = set()
     matches: list[Match] = []
     unmatched: list[DeclaredPoint] = []
 
+    # Stable, so the declaration's order is otherwise unchanged; and put back
+    # in declaration order below, so the report reads as it always did.
+    declared = list(declaration)
+    order = {id(d): i for i, d in enumerate(declared)}
+    declared.sort(key=_claim_order)
+
+    # AN ENTRY THAT EXPECTS NO READING TAKES NO POINT FROM UNDER A READER'S
+    # NAME. Handed a second point under a name a reading declaration took a
+    # point from, it was judged as reading -- a point that did not read put a
+    # regression on an entry whose own declaration says it expects none. The
+    # point it would have taken stays as it was: unclaimed, and reported so.
+    #
+    # BY EACH PASS'S OWN SPELLING. In the exact pass the name is the exact
+    # one: an entry whose exact name is a different point that only
+    # normalises like a reader's keeps that point, as it always did. In the
+    # normalised pass it is the normalised key, taken in either pass.
+    readers_took_exact: set[str] = set()
+    readers_took_normalised: set[str] = set()
+
+    def took(point: DeclaredPoint) -> None:
+        if expects_reading(point):
+            readers_took_exact.add(point.name)
+            readers_took_normalised.add(normalise_name(point.name))
+
     # Exact, then normalised, then template -- most confident first, so a
     # template pattern can never steal a point an exact name would have claimed.
+    # Each rule above holds within each pass, not across them.
     pending: list[DeclaredPoint] = []
-    for declared in declaration:
-        live = exact.get(declared.name)
-        if live is not None and live.path not in claimed:
-            claimed.add(live.path)
-            matches.append(Match(declared, live, "exact"))
+    takers: dict[str, int] = {}
+    for point in declared:
+        if point.name in readers_took_exact and not expects_reading(point):
+            unmatched.append(point)
+            continue
+        live = _first_unclaimed(exact.get(point.name), claimed)
+        if live is not None:
+            claimed.add(id(live))
+            matches.append(Match(point, live, "exact"))
+            takers[point.name] = takers.get(point.name, 0) + 1
+            took(point)
         else:
-            pending.append(declared)
+            pending.append(point)
+    # A declaration carries no address. Where more than one declaration of a
+    # name TOOK a point (so the name holds more than one), which took which
+    # is capture order and nothing else, so the match says `order` and the
+    # report says so (for an enabled declaration: a disabled one's match is
+    # judged only on whether it is live), rather than reading as an exact
+    # pairing it is not.
+    matches = [Match(m.declared, m.live, "order")
+               if takers[m.declared.name] > 1 else m
+               for m in matches]
 
     still_pending: list[DeclaredPoint] = []
-    for declared in pending:
-        live = normalised.get(normalise_name(declared.name))
-        if live is not None and live.path not in claimed:
-            claimed.add(live.path)
-            matches.append(Match(declared, live, "normalised"))
+    for point in pending:
+        key = normalise_name(point.name)
+        if key in readers_took_normalised and not expects_reading(point):
+            unmatched.append(point)
+            continue
+        live = _first_unclaimed(normalised.get(key), claimed)
+        if live is not None:
+            claimed.add(id(live))
+            matches.append(Match(point, live, "normalised"))
+            took(point)
         else:
-            still_pending.append(declared)
+            still_pending.append(point)
 
-    for declared in still_pending:
-        pattern = _vocabulary.member("template_pattern")(declared.name)
+    for point in still_pending:
+        pattern = _vocabulary.member("template_pattern")(point.name)
         hit = None
         if pattern is not None:
-            for point in walk.points:
-                if point.path not in claimed and pattern.match(point.name):
-                    hit = point
+            for live in points:
+                if id(live) not in claimed and pattern.match(live.name):
+                    hit = live
                     break
         if hit is not None:
-            claimed.add(hit.path)
-            matches.append(Match(declared, hit, "template"))
+            claimed.add(id(hit))
+            matches.append(Match(point, hit, "template"))
         else:
-            unmatched.append(declared)
+            unmatched.append(point)
 
+    matches.sort(key=lambda m: order[id(m.declared)])
+    unmatched.sort(key=lambda d: order[id(d)])
+    # A name holding more points than the declarations claimed: still
+    # reported, and which ones were left over is the capture's order.
+    duplicated = {}
+    for name, named in exact.items():
+        left = sum(1 for p in named if id(p) not in claimed)
+        if len(named) > 1 and left:
+            duplicated[name] = len(named)
     return matches, unmatched, duplicated
 
 
@@ -385,6 +482,10 @@ def _compare(declaration: DeclarationSource, walk: Capture, *,
                         # and a comparison must not fail for want of a time.
                         captured_at=getattr(walk, "captured_at", None))
     findings: list[Finding] = []
+    # READ ONCE. A point is claimed by itself below, and `points` promises
+    # nothing about handing back the same objects twice -- the kit's own
+    # stand-in builds them afresh on every read.
+    points = list(walk.points)
 
     # EVERY declared point is paired, including the ones the declaration marks
     # disabled. Excluding them from pairing was the first cut and it was wrong in
@@ -400,16 +501,17 @@ def _compare(declaration: DeclarationSource, walk: Capture, *,
     # `.points` on both, never iteration of the object itself. The protocol is
     # the whole contract a second bridge gets: anything this module needs that
     # the protocol does not declare is a requirement nobody outside can discover.
-    all_matches, unmatched_declared, duplicated = _pair(list(declaration.points), walk)
+    all_matches, unmatched_declared, duplicated = _pair(list(declaration.points), points)
     for name, count in sorted(duplicated.items()):
         findings.append(Finding(
             "duplicate_address", name,
             f"the capture holds {count} points at this one address and the "
-            f"pairing keeps the first; the rest are not reported at all, and "
-            f"which one survives is the order the capture listed them in"))
-    matched_paths = {m.live.path for m in all_matches}
+            f"declaration claims fewer; each declaration takes the next one in "
+            f"capture order, so which point is left over is the order the "
+            f"capture listed them in"))
+    matched = {id(m.live) for m in all_matches}
     report.matches = all_matches
-    report.unmatched_live = [s for s in walk.points if s.path not in matched_paths]
+    report.unmatched_live = [s for s in points if id(s) not in matched]
 
     if not include_disabled_in_config:
         unmatched_declared = [s for s in unmatched_declared if not s.disabled]
@@ -487,7 +589,18 @@ def _compare(declaration: DeclarationSource, walk: Capture, *,
                 match.declared.source, live.path))
         else:
             _compare_thresholds(match, findings)
-        if match.how != "exact":
+        if match.how == "order":
+            # An exact name, paired by position: the name has more than one
+            # declaration and more than one point, and a declaration carries
+            # no address to say which is which.
+            findings.append(Finding(
+                "matched_inexactly", name,
+                f"matched to captured point {live.name!r} at {live.path} by capture "
+                f"order: more than one declaration and more than one point carry "
+                f"this name, and nothing in the declaration says which is which; "
+                f"confirm the pairing before trusting its findings",
+                match.declared.source, live.path))
+        elif match.how != "exact":
             findings.append(Finding(
                 "matched_inexactly", name,
                 f"matched to captured point {live.name!r} by {match.how}, not by an "

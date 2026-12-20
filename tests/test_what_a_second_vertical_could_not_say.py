@@ -34,6 +34,9 @@ class _Point:
         self.disabled = False
         self.units = None
         self.thresholds: dict = {}
+        # The protocol declares both; a point a declaration takes is judged
+        # on them.
+        self.state, self.is_enabled = "good", True
 
 
 class _Rebuilding:
@@ -96,8 +99,33 @@ class TestARenameForNamesThatCarryTheSeparator:
 
 
 class TestTwoPointsAtOneAddress:
+    """#13 at its word: two points under one name AT ONE ADDRESS. The class
+    below it was named for this and built its points at different addresses,
+    so a claim keyed by address dropped the second point in silence and no
+    test here saw it."""
+
+    def _report(self, points):
+        return diff.compare(conformance.DeclarationSource(conformance.SAMPLE_DECLARATION),
+                            _Rebuilding(points),
+                            vocabulary=conformance.ReferenceVocabulary())
+
+    def test_the_second_point_is_reported(self):
+        report = self._report([_Point("line1.spindle", "/p/1"),
+                               _Point("line1.spindle", "/p/1", reads=False)])
+        found = [f for f in report.findings if f.kind == "duplicate_address"]
+        assert len(found) == 1 and "2 points" in found[0].detail, report.findings
+
+    def test_three_at_one_address_are_counted_as_three(self):
+        report = self._report([_Point("F-1", "/p/1"), _Point("F-1", "/p/1"),
+                               _Point("F-1", "/p/1")])
+        found = [f for f in report.findings if f.kind == "duplicate_address"]
+        assert len(found) == 1 and "3 points" in found[0].detail, found
+
+
+class TestOneNameAtTwoAndThreeAddresses:
     """#13. `setdefault` keeps the first, and which one that is was the order
-    the capture listed them in."""
+    the capture listed them in. Its points are at their own addresses; the
+    class above holds the one-address case."""
 
     def _report(self, points):
         return diff.compare(conformance.DeclarationSource(conformance.SAMPLE_DECLARATION),
